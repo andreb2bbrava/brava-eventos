@@ -58,6 +58,8 @@ type ColunaExportacao<Row> = {
   valor: (row: Row) => string;
 };
 
+const PARTICIPANTES_POR_LOTE = 1000;
+
 const colunasParticipantesExportacao: ColunaExportacao<LinhaParticipanteExportacao>[] = [
   { cabecalho: "Ordem Cadastro", valor: (row) => String(row.ordemCadastro) },
   { cabecalho: "Nome", valor: (row) => row.nome },
@@ -138,6 +140,9 @@ export default function EventoDashboard() {
 
   const [participantes, setParticipantes] =
     useState<any[]>([]);
+
+  const [totalParticipantes, setTotalParticipantes] =
+    useState(0);
 
   const [busca, setBusca] =
     useState("");
@@ -271,22 +276,76 @@ export default function EventoDashboard() {
 
     // PARTICIPANTES
 
-    const { data } =
-      await supabase
-        .from("participantes")
-        .select("*")
-        .eq(
-          "evento_id",
-          eventoData.id
-        )
-        .order("id", {
-          ascending: false,
-        });
+    const participantesCarregados: any[] = [];
+    let ultimoId: number | null = null;
+    let totalParticipantesBanco: number | null = null;
 
-    if (data) {
+    while (true) {
+      let resultadoPagina: {
+        data: any[] | null;
+        error: { message: string } | null;
+        count: number | null;
+      };
 
-      setParticipantes(data);
+      if (ultimoId === null) {
+        resultadoPagina = await supabase
+          .from("participantes")
+          .select("*", { count: "exact" })
+          .eq("evento_id", eventoData.id)
+          .order("id", { ascending: false })
+          .range(0, PARTICIPANTES_POR_LOTE - 1);
+      } else {
+        resultadoPagina = await supabase
+          .from("participantes")
+          .select("*")
+          .eq("evento_id", eventoData.id)
+          .lt("id", ultimoId)
+          .order("id", { ascending: false })
+          .range(0, PARTICIPANTES_POR_LOTE - 1);
+      }
+
+      const { data, error, count } = resultadoPagina;
+
+      if (error || !data) {
+        console.error("Erro ao carregar participantes do evento:", error);
+        return;
+      }
+
+      if (ultimoId === null) {
+        if (count === null) {
+          console.error("A contagem de participantes não foi retornada pelo Supabase.");
+          return;
+        }
+
+        totalParticipantesBanco = count;
+      }
+
+      if (data.length === 0) {
+        break;
+      }
+
+      participantesCarregados.push(...data);
+
+      const novoUltimoId = Number(data[data.length - 1].id);
+      if (!Number.isFinite(novoUltimoId) || (ultimoId !== null && novoUltimoId >= ultimoId)) {
+        console.error("Não foi possível avançar a paginação dos participantes do evento.");
+        return;
+      }
+
+      if (data.length < PARTICIPANTES_POR_LOTE) {
+        break;
+      }
+
+      ultimoId = novoUltimoId;
     }
+
+    if (totalParticipantesBanco === null) {
+      console.error("A contagem de participantes não foi retornada pelo Supabase.");
+      return;
+    }
+
+    setParticipantes(participantesCarregados);
+    setTotalParticipantes(totalParticipantesBanco);
 
     const podeCorrigirSlugLegado = canEditEventRole(role);
     await carregarListas(eventoData.id, podeCorrigirSlugLegado, role ?? null);
@@ -659,6 +718,7 @@ export default function EventoDashboard() {
     }
 
     setParticipantes((prev) => prev.filter((item) => item.id !== id));
+    setTotalParticipantes((prev) => Math.max(0, prev - 1));
     setMensagemParticipante({ tipo: "sucesso", texto: "Participante excluido com sucesso." });
   }
 
@@ -919,10 +979,19 @@ export default function EventoDashboard() {
 
   // ANALÍTICOS
 
-  const indicadoresParticipantes = useMemo(
+  const indicadoresCalculados = useMemo(
     () => calcularIndicadoresParticipantes(participantes),
     [participantes]
   );
+  const indicadoresParticipantes = {
+    ...indicadoresCalculados,
+    totalInscritos: totalParticipantes,
+    totalPendentes: totalParticipantes - indicadoresCalculados.totalPresentes,
+    porcentagemComparecimento:
+      totalParticipantes > 0
+        ? Math.round((indicadoresCalculados.totalPresentes / totalParticipantes) * 100)
+        : 0,
+  };
 
   const cardsIndicadores = [
     {
