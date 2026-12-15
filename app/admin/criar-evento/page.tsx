@@ -180,9 +180,9 @@ export default function CriarEventoPage() {
 
     }
 
-    const inicioDate = new Date(inicioEvento);
+    const inicioDate = new Date(`${inicioEvento}-03:00`);
 
-    const terminoDate = new Date(terminoEvento);
+    const terminoDate = new Date(`${terminoEvento}-03:00`);
 
     if (Number.isNaN(inicioDate.getTime())) {
 

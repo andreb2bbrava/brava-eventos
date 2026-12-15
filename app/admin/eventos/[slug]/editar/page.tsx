@@ -34,28 +34,14 @@ type Staff = {
 
 };
 
-function separarDataHora(dataHora: string | null) {
+function paraCampoBrasilia(valor: string | null) {
+  if (!valor) return "";
 
-  if (!dataHora) {
+  const instante = new Date(valor);
+  if (Number.isNaN(instante.getTime())) return "";
 
-    return { data: "", hora: "" };
-
-  }
-
-  const dataObj = new Date(dataHora);
-
-  if (Number.isNaN(dataObj.getTime())) {
-
-    return { data: "", hora: "" };
-
-  }
-
-  const data = dataObj.toISOString().slice(0, 10);
-
-  const hora = dataObj.toISOString().slice(11, 16);
-
-  return { data, hora };
-
+  // datetime-local recebe a hora de Brasília (UTC-03) sem indicador de fuso.
+  return new Date(instante.getTime() - 3 * 60 * 60 * 1000).toISOString().slice(0, 16);
 }
 
 const TAMANHO_MAXIMO_BANNER = 3 * 1024 * 1024;
@@ -166,6 +152,8 @@ export default function EditarEventoPage() {
 
     useState("");
 
+  const [originais, setOriginais] = useState({ inicio: "", termino: "" });
+
   const [inicioEvento, setInicioEvento] =
 
     useState("");
@@ -260,15 +248,16 @@ export default function EditarEventoPage() {
 
     setDescricao(evento.descricao || "");
 
-    const inicioCalculado = evento.inicio_evento || (evento.data_evento && evento.hora_evento ? `${evento.data_evento}T${evento.hora_evento}` : null);
+    const inicio = evento.inicio_evento
+      ? paraCampoBrasilia(evento.inicio_evento)
+      : evento.data_evento && evento.hora_evento
+        ? `${evento.data_evento}T${evento.hora_evento.slice(0, 5)}`
+        : "";
+    const termino = paraCampoBrasilia(evento.termino_evento);
 
-    const partesInicio = separarDataHora(inicioCalculado);
-
-    setInicioEvento(partesInicio.data && partesInicio.hora ? `${partesInicio.data}T${partesInicio.hora}` : "");
-
-    const partesTermino = separarDataHora(evento.termino_evento || null);
-
-    setTerminoEvento(partesTermino.data && partesTermino.hora ? `${partesTermino.data}T${partesTermino.hora}` : "");
+    setOriginais({ inicio, termino });
+    setInicioEvento(inicio);
+    setTerminoEvento(termino);
 
     setDataEvento(
 
@@ -538,9 +527,9 @@ export default function EditarEventoPage() {
 
     }
 
-    const inicioDate = new Date(inicioEvento);
+    const inicioDate = new Date(`${inicioEvento}-03:00`);
 
-    const terminoDate = new Date(terminoEvento);
+    const terminoDate = new Date(`${terminoEvento}-03:00`);
 
     if (Number.isNaN(inicioDate.getTime()) || Number.isNaN(terminoDate.getTime())) {
 
@@ -630,7 +619,7 @@ export default function EditarEventoPage() {
 
     }
 
-    const partesInicio = separarDataHora(inicioDate.toISOString());
+    const [dataInicio, horaInicio] = inicioEvento.split("T");
 
     const payload = {
 
@@ -640,13 +629,15 @@ export default function EditarEventoPage() {
 
       descricao: descricao.trim() || null,
 
-      inicio_evento: inicioDate.toISOString(),
+      ...(inicioEvento !== originais.inicio && {
+        inicio_evento: inicioDate.toISOString(),
+        data_evento: dataInicio,
+        hora_evento: horaInicio,
+      }),
 
-      termino_evento: terminoDate.toISOString(),
-
-      data_evento: partesInicio.data || null,
-
-      hora_evento: partesInicio.hora || null,
+      ...(terminoEvento !== originais.termino && {
+        termino_evento: terminoDate.toISOString(),
+      }),
 
       local_evento: localEvento.trim(),
 
