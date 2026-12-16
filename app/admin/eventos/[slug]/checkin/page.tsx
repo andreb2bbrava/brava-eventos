@@ -1,5 +1,6 @@
 "use client";
 
+import { compararNomes, correspondeBusca, normalizarTextoBusca, paginarParticipantes } from "@/lib/listasParticipantes";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -19,18 +20,10 @@ type Participante = {
   nome: string;
   whatsapp: string | null;
   lista_id: number | null;
-  presente: boolean;
+  presente: boolean | null;
   entrada_confirmada_em: string | null;
   sexo_estimado?: string | null;
 };
-
-function normalizarTextoBusca(valor: unknown) {
-  return String(valor || "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-}
 
 function sexoParticipanteFiltro(valor: unknown) {
   const sexo = normalizarTextoBusca(valor);
@@ -97,13 +90,17 @@ export default function PortariaCheckinPage() {
     setRoleUsuario(role ?? null);
 
     const [participantesResult, listasResult] = await Promise.all([
-      supabase
-        .from("participantes")
-        .select(
+      paginarParticipantes<Participante>((cursor, limite) => {
+        const consulta = supabase
+          .from("participantes")
+          .select(
           "id,nome,whatsapp,lista_id,presente,entrada_confirmada_em,sexo_estimado"
-        )
-        .eq("evento_id", eventoData.id)
-        .order("id", { ascending: false }),
+          )
+          .eq("evento_id", eventoData.id)
+          .order("id", { ascending: false });
+        if (cursor !== null) consulta.lt("id", cursor);
+        return consulta.limit(limite);
+      }),
       supabase
         .from("listas_evento")
         .select("id,nome,regra")
@@ -151,15 +148,7 @@ export default function PortariaCheckinPage() {
     const termoBusca = normalizarTextoBusca(busca);
 
     const filtrados = participantes.filter((participante) => {
-      const nome = normalizarTextoBusca(participante.nome);
-      const whatsapp = normalizarTextoBusca(participante.whatsapp);
-
-      const passaBusca =
-        !termoBusca ||
-        nome.includes(termoBusca) ||
-        whatsapp.includes(termoBusca);
-
-      if (!passaBusca) return false;
+      if (!correspondeBusca(participante, termoBusca)) return false;
 
       if (filtroStatus === "presentes" && !participante.presente) return false;
       if (filtroStatus === "pendentes" && participante.presente) return false;
@@ -191,11 +180,7 @@ export default function PortariaCheckinPage() {
         return Number(b.id) - Number(a.id);
       }
 
-      const nomeA = String(a.nome || "").localeCompare(
-        String(b.nome || ""),
-        "pt-BR",
-        { sensitivity: "base" }
-      );
+      const nomeA = compararNomes(String(a.nome || ""), String(b.nome || ""));
 
       return ordenacaoParticipantes === "nome_az" ? nomeA : nomeA * -1;
     });
@@ -246,7 +231,8 @@ export default function PortariaCheckinPage() {
 
       const result = await response.json();
 
-      if (!response.ok || result.error) {
+      const conflito = response.status === 409 && result.participante?.id === participante.id;
+      if (!conflito && (!response.ok || result.error)) {
         setMensagemParticipante({
           tipo: "erro",
           texto: result.error || "Não foi possível atualizar o check-in.",
@@ -272,6 +258,12 @@ export default function PortariaCheckinPage() {
             : item
         )
       );
+
+      if (conflito) {
+        setUltimoCheckin((anterior) => anterior?.id === participante.id ? null : anterior);
+        setMensagemParticipante({ tipo: "erro", texto: `${participante.nome}: ${result.error}` });
+        return;
+      }
 
       if (action === "checkin") {
         setUltimoCheckin(participante);

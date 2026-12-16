@@ -1,5 +1,6 @@
 "use client";
 
+import { paginarParticipantes } from "@/lib/listasParticipantes";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -239,12 +240,16 @@ export default function ParticipantesDaListaPage() {
   const [sexo, setSexo] = useState("");
 
   const carregarParticipantes = useCallback(async (eventoId: number, listaIdAtual: number) => {
-    const { data: participantesData } = await supabase
-      .from("participantes")
-      .select("id, nome, whatsapp, email, presente, entrada_confirmada_em")
-      .eq("evento_id", eventoId)
-      .eq("lista_id", listaIdAtual)
-      .order("id", { ascending: false });
+    const { data: participantesData } = await paginarParticipantes<ParticipanteLista>((cursor, limite) => {
+      const consulta = supabase
+        .from("participantes")
+        .select("id, nome, whatsapp, email, presente, entrada_confirmada_em")
+        .eq("evento_id", eventoId)
+        .eq("lista_id", listaIdAtual)
+        .order("id", { ascending: false });
+      if (cursor !== null) consulta.lt("id", cursor);
+      return consulta.limit(limite);
+    });
 
     if (participantesData) {
       setParticipantes(participantesData as ParticipanteLista[]);

@@ -306,11 +306,6 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: "Voce nao possui acesso a este evento." }, { status: 403 });
     }
 
-    const participante = await buscarParticipanteNoEvento(participanteId, eventoId);
-    if (!participante) {
-      return NextResponse.json({ error: "Participante nao encontrado neste evento." }, { status: 404 });
-    }
-
     const updatePayload =
       action === "checkin"
         ? {
@@ -322,18 +317,53 @@ export async function PATCH(request: Request) {
             entrada_confirmada_em: null,
           };
 
-    const { data: participanteAtualizado, error: updateError } = await supabaseAdmin
+    const atualizacao = supabaseAdmin
       .from("participantes")
       .update(updatePayload)
       .eq("id", participanteId)
-      .eq("evento_id", eventoId)
-      .select("id, nome, presente, entrada_confirmada_em")
-      .single();
+      .eq("evento_id", eventoId);
 
-    if (updateError || !participanteAtualizado) {
+    // A condição faz parte do UPDATE. Registros antigos com presença nula são pendentes.
+    const transicao = action === "checkin"
+      ? atualizacao.or("presente.eq.false,presente.is.null")
+      : atualizacao.eq("presente", true);
+
+    const { data: participanteAtualizado, error: updateError } = await transicao
+      .select("id, nome, lista_id, presente, entrada_confirmada_em")
+      .maybeSingle();
+
+    if (updateError) {
       return NextResponse.json({ error: "Nao foi possivel atualizar o check-in." }, { status: 400 });
     }
 
+    if (!participanteAtualizado) {
+      const { data: atual, error } = await supabaseAdmin
+        .from("participantes")
+        .select("id, presente, entrada_confirmada_em")
+        .eq("id", participanteId)
+        .eq("evento_id", eventoId)
+        .maybeSingle();
+
+      if (error) {
+        return NextResponse.json({ error: "Não foi possível consultar a presença atual." }, { status: 500 });
+      }
+      if (!atual) {
+        return NextResponse.json({ error: "Participante nao encontrado neste evento." }, { status: 404 });
+      }
+
+      const presente = atual.presente === true;
+      const mensagem = presente !== (action === "checkin")
+        ? "A presença mudou novamente. Confira o estado atualizado."
+        : presente
+          ? "A entrada já foi registrada. O horário original foi mantido."
+          : "O participante já está sem check-in.";
+      return NextResponse.json(
+        { error: mensagem, participante: { ...atual, presente } },
+        { status: 409 }
+      );
+    }
+
+    const { lista_id, ...participante } = participanteAtualizado;
     const evento = await buscarEventoResumo(eventoId);
 
     await registrarAuditLog(
@@ -342,7 +372,7 @@ export async function PATCH(request: Request) {
         entidade: "participante",
         entidadeId: String(participanteId),
         eventoId,
-        listaId: participante.lista_id || null,
+        listaId: lista_id || null,
         participanteId,
         descricao:
           action === "checkin"
@@ -360,7 +390,7 @@ export async function PATCH(request: Request) {
 
     return NextResponse.json({
       success: true,
-      participante: participanteAtualizado,
+      participante,
     });
   } catch {
     return NextResponse.json({ error: "Erro interno ao atualizar participante." }, { status: 500 });

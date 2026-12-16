@@ -1,5 +1,6 @@
 "use client";
 
+import { compararNomes, correspondeBusca, normalizarTextoBusca } from "@/lib/listasParticipantes";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
@@ -101,14 +102,6 @@ function slugListaEhValido(valor: string | null | undefined) {
   }
 
   return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug);
-}
-
-function normalizarTextoBusca(valor: unknown) {
-  return String(valor || "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
 }
 
 function sexoParticipanteFiltro(valor: unknown) {
@@ -628,7 +621,8 @@ export default function EventoDashboard() {
     const result = await response.json();
     setProcessandoParticipanteId(null);
 
-    if (!response.ok || result.error) {
+    const conflito = response.status === 409 && result.participante?.id === id;
+    if (!conflito && (!response.ok || result.error)) {
       setMensagemParticipante({ tipo: "erro", texto: result.error || "Nao foi possivel atualizar o check-in." });
       return;
     }
@@ -646,6 +640,11 @@ export default function EventoDashboard() {
           : item
       )
     );
+
+    if (conflito) {
+      setMensagemParticipante({ tipo: "erro", texto: result.error });
+      return;
+    }
 
     setMensagemParticipante({
       tipo: "sucesso",
@@ -911,13 +910,7 @@ export default function EventoDashboard() {
     const termoBusca = normalizarTextoBusca(busca);
 
     const filtrados = participantes.filter((participante) => {
-      const nome = normalizarTextoBusca(participante.nome);
-      const whatsapp = normalizarTextoBusca(participante.whatsapp);
-      const passaBusca = !termoBusca || nome.includes(termoBusca) || whatsapp.includes(termoBusca);
-
-      if (!passaBusca) {
-        return false;
-      }
+      if (!correspondeBusca(participante, termoBusca)) return false;
 
       if (filtroStatus === "presentes" && !participante.presente) {
         return false;
@@ -957,7 +950,7 @@ export default function EventoDashboard() {
         return Number(b.id) - Number(a.id);
       }
 
-      const nomeA = String(a.nome || "").localeCompare(String(b.nome || ""), "pt-BR", { sensitivity: "base" });
+      const nomeA = compararNomes(String(a.nome || ""), String(b.nome || ""));
 
       if (ordenacaoParticipantes === "nome_az") {
         return nomeA;
@@ -1099,30 +1092,28 @@ const percentualIndeterminado =
     ? Math.max(0, 100 - percentualHomens - percentualMulheres)
     : 0;
 
-const desempenhoListas = listasEvento
-  .map((lista) => {
-    const participantesLista = participantes.filter(
-      (participante) => Number(participante.lista_id) === Number(lista.id)
-    );
+  const desempenhoListas = useMemo(() => {
+    const totais = new Map<number, { inscritos: number; presentes: number }>();
+    for (const participante of participantes) {
+      const id = Number(participante.lista_id);
+      const total = totais.get(id) ?? { inscritos: 0, presentes: 0 };
+      total.inscritos++;
+      if (participante.presente) total.presentes++;
+      totais.set(id, total);
+    }
 
-    const inscritos = participantesLista.length;
-    const presentes = participantesLista.filter(
-      (participante) => participante.presente
-    ).length;
-
-    const comparecimento =
-      inscritos > 0 ? Math.round((presentes / inscritos) * 100) : 0;
-
-    return {
-      id: lista.id,
-      nome: lista.nome,
-      inscritos,
-      presentes,
-      comparecimento,
-      ativa: lista.ativa,
-    };
-  })
-  .sort((a, b) => b.inscritos - a.inscritos);
+    return listasEvento.map((lista) => {
+      const { inscritos = 0, presentes = 0 } = totais.get(Number(lista.id)) ?? {};
+      return {
+        id: lista.id,
+        nome: lista.nome,
+        inscritos,
+        presentes,
+        comparecimento: inscritos > 0 ? Math.round((presentes / inscritos) * 100) : 0,
+        ativa: lista.ativa,
+      };
+    }).sort((a, b) => b.inscritos - a.inscritos);
+  }, [listasEvento, participantes]);
 
   if (acessoNegado) {
     return (
