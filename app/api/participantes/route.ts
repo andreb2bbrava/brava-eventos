@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
+import { chaveDuplicidade, erroEhDuplicidadeParticipante } from "@/lib/participantes";
 import { registrarAuditLog } from "@/lib/auditoria";
-import { classificarParticipante } from "@/lib/inteligencia";
+import { prepararNomes, montarParticipante, buscarConflitos, comReservaLocal, duplicidadesAdministrativas } from "@/lib/cadastroParticipantes";
 import { canManageParticipantsRole, isAdminRole, resolverRoleUsuario, type RoleUsuario } from "@/lib/roles";
-import { erroEhDuplicidadeParticipante, normalizarNomeParticipante } from "@/lib/participantes";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
 
 type UsuarioAutenticado = {
@@ -76,17 +76,6 @@ async function validarAcessoEvento(usuario: UsuarioAutenticado, eventoId: number
   return !!data;
 }
 
-async function buscarParticipanteNoEvento(participanteId: number, eventoId: number) {
-  const { data } = await supabaseAdmin
-    .from("participantes")
-    .select("id, nome, evento_id, lista_id")
-    .eq("id", participanteId)
-    .eq("evento_id", eventoId)
-    .maybeSingle();
-
-  return data;
-}
-
 async function buscarEventoResumo(eventoId: number) {
   const { data } = await supabaseAdmin.from("eventos").select("id, nome").eq("id", eventoId).maybeSingle();
   return data;
@@ -103,173 +92,105 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Usuario sem permissao para cadastrar participantes." }, { status: 403 });
     }
 
-    const body = (await request.json()) as {
-      modo?: "single" | "bulk";
-      eventoId?: number;
-      listaId?: number;
-      participante?: {
-        nome?: string;
-        whatsapp?: string | null;
-        email?: string | null;
-      };
-      nomes?: string[];
-    };
-
-    const modo = body?.modo;
-    const eventoId = Number(body?.eventoId);
-    const listaId = Number(body?.listaId);
-
-    if (!Number.isFinite(eventoId) || !Number.isFinite(listaId) || (modo !== "single" && modo !== "bulk")) {
-      return NextResponse.json({ error: "Dados invalidos para cadastro de participante." }, { status: 400 });
+    const body = await request.json();
+    const { modo, participante } = body;
+    const eventoId = Number(body.eventoId);
+    const listaId = Number(body.listaId);
+    const usuario = authResult.usuario;
+    const superAdmin = usuario.role === "super_admin";
+    if (!Number.isSafeInteger(eventoId) || !Number.isSafeInteger(listaId) || eventoId < 1 || listaId < 1) {
+      return NextResponse.json({ error: "Evento ou lista inválidos." }, { status: 400 });
     }
-
-    const autorizado = await validarAcessoEvento(authResult.usuario, eventoId);
-    if (!autorizado) {
-      return NextResponse.json({ error: "Voce nao possui acesso a este evento." }, { status: 403 });
+    if (!(await validarAcessoEvento(usuario, eventoId))) {
+      return NextResponse.json({ error: "Você não possui acesso a este evento." }, { status: 403 });
     }
+    if (modo === "mover") {
+      if (!superAdmin) return NextResponse.json({ error: "Ação restrita ao super_admin." }, { status: 403 });
+    } else if (modo !== "single" && modo !== "bulk") {
+      return NextResponse.json({ error: "Operação inválida." }, { status: 400 });
+    }
+    const { data: destino, error: erroLista } = await supabaseAdmin.from("listas_evento")
+      .select("id").eq("id", listaId).eq("evento_id", eventoId).maybeSingle();
+    if (erroLista || !destino) return NextResponse.json({ error: "Lista indisponível neste evento." }, { status: 404 });
 
-    const evento = await buscarEventoResumo(eventoId);
-
-    if (modo === "single") {
-      const nome = String(body?.participante?.nome || "").trim();
-      const whatsapp = String(body?.participante?.whatsapp || "").trim();
-      const email = String(body?.participante?.email || "").trim();
-
-      if (!nome) {
-        return NextResponse.json({ error: "Nome obrigatorio." }, { status: 400 });
+    if (modo === "mover") {
+      const { participanteId, origemId, nome } = body;
+      if (!Number.isSafeInteger(participanteId) || typeof nome !== "string" || !chaveDuplicidade(nome) ||
+          !Number.isSafeInteger(origemId) || origemId === listaId) {
+        return NextResponse.json({ error: "Transferência inválida." }, { status: 400 });
       }
-
-      const nomeNormalizado = normalizarNomeParticipante(nome);
-      const classificacao = classificarParticipante(nome);
-
-      const { data: novoParticipante, error } = await supabaseAdmin
-        .from("participantes")
-        .insert([
-          {
-            evento_id: eventoId,
-            lista_id: listaId,
-            nome,
-            nome_normalizado: nomeNormalizado,
-            whatsapp: whatsapp || null,
-            email: email || null,
-            sexo_estimado: classificacao.sexoEstimado,
-            confianca_sexo: classificacao.confiancaSexo,
-            metodo_classificacao: classificacao.metodoClassificacao,
-            motor_inteligencia: classificacao.motorInteligencia,
-            versao_motor: classificacao.versaoMotor,
-            classificado_em: classificacao.classificadoEm,
-            presente: false,
-          },
-        ])
-        .select("id, nome, whatsapp, email, presente, entrada_confirmada_em")
-        .single();
-
-      if (error || !novoParticipante) {
-        if (erroEhDuplicidadeParticipante(error)) {
-          return NextResponse.json({ error: "Participante já cadastrado nesta lista." }, { status: 409 });
+      const chave = chaveDuplicidade(nome);
+      return await comReservaLocal(eventoId, [chave], async () => {
+        const conflito = await buscarConflitos(eventoId, [chave], { destinoId: listaId });
+        if (conflito.size) {
+          return NextResponse.json({ error: "Este nome já consta na lista de destino." }, { status: 409 });
         }
-
-        return NextResponse.json({ error: "Nao foi possivel adicionar participante." }, { status: 400 });
-      }
-
-      await registrarAuditLog(
-        {
-          acao: "participante_adicionado",
-          entidade: "participante",
-          entidadeId: String(novoParticipante.id),
-          eventoId,
-          listaId,
-          participanteId: novoParticipante.id,
-          descricao: `Adicionou o participante ${nome}${evento?.nome ? ` no evento ${evento.nome}.` : "."}`,
-          dadosNovos: {
-            nome,
-            whatsapp: whatsapp || null,
-            email: email || null,
-          },
-        },
-        { request }
-      );
-
-      return NextResponse.json({ success: true, participante: novoParticipante });
-    }
-
-    const nomesRaw = Array.isArray(body?.nomes) ? body.nomes : [];
-    const nomes = nomesRaw.map((item) => String(item || "").trim()).filter(Boolean);
-
-    if (nomes.length === 0) {
-      return NextResponse.json({ error: "Informe ao menos um nome para importacao." }, { status: 400 });
-    }
-
-    const payload: Array<{
-      evento_id: number;
-      lista_id: number;
-      nome: string;
-      nome_normalizado: string;
-      sexo_estimado: string;
-      confianca_sexo: number;
-      metodo_classificacao: string;
-      motor_inteligencia: string;
-      versao_motor: string;
-      classificado_em: string;
-      presente: boolean;
-    }> = [];
-
-    for (const nome of nomes) {
-      const nomeNormalizado = normalizarNomeParticipante(nome);
-      if (!nomeNormalizado) {
-        continue;
-      }
-
-      const classificacao = classificarParticipante(nome);
-
-      payload.push({
-        evento_id: eventoId,
-        lista_id: listaId,
-        nome,
-        nome_normalizado: nomeNormalizado,
-        sexo_estimado: classificacao.sexoEstimado,
-        confianca_sexo: classificacao.confiancaSexo,
-        metodo_classificacao: classificacao.metodoClassificacao,
-        motor_inteligencia: classificacao.motorInteligencia,
-        versao_motor: classificacao.versaoMotor,
-        classificado_em: classificacao.classificadoEm,
-        presente: false,
+        const { data: alterado, error } = await supabaseAdmin.from("participantes")
+          .update({ lista_id: listaId })
+          .eq("id", participanteId).eq("evento_id", eventoId)
+          .eq("nome", nome).eq("lista_id", origemId).select("id,nome").maybeSingle();
+        if (error || !alterado) {
+          return NextResponse.json({ error: "Não foi possível alterar a lista. Confira o cadastro atual." }, { status: 409 });
+        }
+        await registrarAuditLog({
+          acao: "participante_transferido",
+          entidade: "participante", entidadeId: String(participanteId), eventoId,
+          listaId, participanteId,
+          descricao: `Transferiu ${alterado.nome} para outra lista.`,
+          dadosAnteriores: { lista_id: origemId }, dadosNovos: { lista_id: listaId },
+        }, { request });
+        return NextResponse.json({ success: true });
       });
     }
 
-    if (payload.length === 0) {
-      return NextResponse.json({ success: true, inseridos: 0, ignorados: nomes.length });
+    const individual = modo === "single";
+    const entrada = individual ? [participante?.nome] : body.nomes;
+    if (!Array.isArray(entrada) || entrada.length > 200) {
+      return NextResponse.json({ error: "Envie até 200 nomes por lote." }, { status: 400 });
     }
+    const lote = prepararNomes(entrada);
+    if (!lote) return NextResponse.json({ error: "Informe nomes válidos." }, { status: 400 });
 
-    const { error: insertError } = await supabaseAdmin.from("participantes").insert(payload);
-
-    if (insertError) {
-      if (erroEhDuplicidadeParticipante(insertError)) {
-        return NextResponse.json({ error: "Participante já cadastrado nesta lista." }, { status: 409 });
+    return await comReservaLocal(eventoId, lote.nomes.keys(), async () => {
+      // Uma colisão no índice existente por lista aborta a escrita do lote inteiro.
+      // Reconsultar uma vez para separar o conflito dos demais nomes.
+      for (let tentativa = 0; tentativa < 2; tentativa++) {
+        const conflitos = await buscarConflitos(eventoId, lote.nomes.keys());
+        const duplicidades = await duplicidadesAdministrativas(eventoId, listaId, conflitos, superAdmin);
+        if (individual && duplicidades.length) {
+          return NextResponse.json({ error: duplicidades[0].mensagem, duplicidades }, { status: 409 });
+        }
+        const payload = [...lote.nomes].filter(([chave]) => !conflitos.has(chave)).map(([, nome]) => ({
+          ...montarParticipante(eventoId, listaId, nome),
+          ...(individual ? {
+            whatsapp: String(participante.whatsapp ?? "").trim() || null,
+            email: String(participante.email ?? "").trim() || null,
+          } : {}),
+        }));
+        if (payload.length) {
+          const { data, error } = await supabaseAdmin.from("participantes").insert(payload)
+            .select("id,nome,whatsapp,email,presente,entrada_confirmada_em");
+          if (erroEhDuplicidadeParticipante(error)) continue;
+          if (error || !data?.length) {
+            return NextResponse.json({ error: "Não foi possível cadastrar os participantes." }, { status: 400 });
+          }
+          const novo = data[0];
+          await registrarAuditLog({
+            acao: individual ? "participante_adicionado" : "importacao_massa_participantes",
+            entidade: "participante", eventoId, listaId,
+            ...(individual ? { entidadeId: String(novo.id), participanteId: novo.id } : {}),
+            descricao: individual ? `Adicionou o participante ${novo.nome}.` : `Adicionou ${data.length} participantes em massa.`,
+            dadosNovos: individual ? { nome: novo.nome, whatsapp: novo.whatsapp, email: novo.email } :
+              { quantidade_inserida: data.length, quantidade_ignorada: entrada.length - data.length },
+          }, { request });
+          if (individual) return NextResponse.json({ success: true, participante: novo });
+        }
+        return NextResponse.json({
+          success: true, inseridos: payload.length, ignorados: entrada.length - payload.length,
+          repetidos: lote.repetidos, duplicidades,
+        });
       }
-
-      return NextResponse.json({ error: "Nao foi possivel importar participantes." }, { status: 400 });
-    }
-
-    await registrarAuditLog(
-      {
-        acao: "importacao_massa_participantes",
-        entidade: "participante",
-        eventoId,
-        listaId,
-        descricao: `Adicionou ${payload.length} participantes em massa${evento?.nome ? ` no evento ${evento.nome}.` : "."}`,
-        dadosNovos: {
-          quantidade_inserida: payload.length,
-          quantidade_ignorada: nomes.length - payload.length,
-        },
-      },
-      { request }
-    );
-
-    return NextResponse.json({
-      success: true,
-      inseridos: payload.length,
-      ignorados: nomes.length - payload.length,
+      return NextResponse.json({ error: "Conflito de cadastro na lista. Confira os nomes e tente novamente." }, { status: 409 });
     });
   } catch {
     return NextResponse.json({ error: "Erro interno ao cadastrar participantes." }, { status: 500 });
@@ -408,36 +329,43 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: "Usuario sem permissao para excluir participantes." }, { status: 403 });
     }
 
-    const body = (await request.json()) as {
-      participanteId?: number;
-      eventoId?: number;
-    };
-
+    const body = await request.json();
     const participanteId = Number(body?.participanteId);
     const eventoId = Number(body?.eventoId);
-
-    if (!Number.isFinite(participanteId) || !Number.isFinite(eventoId)) {
+    if (!Number.isSafeInteger(participanteId) || participanteId < 1 ||
+        !Number.isSafeInteger(eventoId) || eventoId < 1) {
       return NextResponse.json({ error: "Dados invalidos para excluir participante." }, { status: 400 });
     }
 
-    const autorizado = await validarAcessoEvento(authResult.usuario, eventoId);
-    if (!autorizado) {
+    // O DELETE comum recebe apenas os dois IDs. Um contexto incompleto nunca
+    // deve converter a resolução de duplicidade em exclusão comum.
+    const duplicidade = ["modo", "origemId", "nome", "chave", "confirmar", "listaId"].some(campo => campo in body);
+    if (duplicidade && authResult.usuario.role !== "super_admin") {
+      return NextResponse.json({ error: "Ação restrita ao super_admin." }, { status: 403 });
+    }
+    if (duplicidade && (body.modo !== "remover" || body.confirmar !== true ||
+        !Number.isSafeInteger(body.origemId) || body.origemId < 1 ||
+        typeof body.nome !== "string" || !body.nome.trim())) {
+      return NextResponse.json({ error: "Exclusão não confirmada ou cadastro inválido." }, { status: 400 });
+    }
+    if (!(await validarAcessoEvento(authResult.usuario, eventoId))) {
       return NextResponse.json({ error: "Voce nao possui acesso a este evento." }, { status: 403 });
     }
 
-    const participante = await buscarParticipanteNoEvento(participanteId, eventoId);
-    if (!participante) {
-      return NextResponse.json({ error: "Participante nao encontrado neste evento." }, { status: 404 });
+    const exclusao = supabaseAdmin.from("participantes").delete()
+      .eq("id", participanteId).eq("evento_id", eventoId);
+    if (duplicidade) {
+      exclusao.eq("lista_id", body.origemId).eq("nome", body.nome);
     }
-
-    const { error: deleteError } = await supabaseAdmin
-      .from("participantes")
-      .delete()
-      .eq("id", participanteId)
-      .eq("evento_id", eventoId);
-
+    const { data: participante, error: deleteError } = await exclusao
+      .select("id,nome,lista_id").maybeSingle();
     if (deleteError) {
       return NextResponse.json({ error: "Nao foi possivel excluir participante." }, { status: 400 });
+    }
+    if (!participante) {
+      return duplicidade
+        ? NextResponse.json({ error: "O cadastro mudou ou já foi excluído. Confira a lista." }, { status: 409 })
+        : NextResponse.json({ error: "Participante nao encontrado neste evento." }, { status: 404 });
     }
 
     const evento = await buscarEventoResumo(eventoId);
@@ -453,6 +381,7 @@ export async function DELETE(request: Request) {
         descricao: `Excluiu o participante ${participante.nome}${evento?.nome ? ` do evento ${evento.nome}.` : "."}`,
         dadosAnteriores: {
           nome: participante.nome,
+          ...(duplicidade ? { lista_id: participante.lista_id, contexto: "duplicidade" } : {}),
         },
       },
       { request }

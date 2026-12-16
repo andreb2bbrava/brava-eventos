@@ -6,13 +6,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import MetaPixel from "@/app/components/MetaPixel";
 import MarketingConsentBanner from "@/app/components/MarketingConsentBanner";
-import {
-  erroEhDuplicidadeParticipante,
-  extrairNomesUnicosPorLinha,
-  mensagemDuplicidadeEvento,
-  normalizarNomeParticipante,
-} from "@/lib/participantes";
-import { classificarParticipante } from "@/lib/inteligencia";
+import { extrairNomesUnicosPorLinha } from "@/lib/participantes";
 import {
   type MarketingConsentStatus,
   sanitizeMetaPixelId,
@@ -45,14 +39,6 @@ type ListaPublica = {
   visibilidade: string | null;
   meta_pixel_id: string | null;
   ativa: boolean;
-};
-
-type ParticipanteDuplicidadeRow = {
-  id: number;
-  nome: string | null;
-  nome_normalizado: string | null;
-  lista_id: number | null;
-  listas_evento?: { regra: string | null } | Array<{ regra: string | null }> | null;
 };
 
 function formatarDataHora(valor: string | null | undefined) {
@@ -128,37 +114,6 @@ function logSupabaseError(contexto: string, error: {
   console.error(`[SUPABASE][${contexto}] details:`, error.details || "-");
   console.error(`[SUPABASE][${contexto}] hint:`, error.hint || "-");
   console.error(`[SUPABASE][${contexto}] code:`, error.code || "-");
-}
-
-function obterRegraDuplicada(row: ParticipanteDuplicidadeRow) {
-  if (!row.listas_evento) {
-    return null;
-  }
-
-  if (Array.isArray(row.listas_evento)) {
-    return (row.listas_evento[0]?.regra || "").trim() || null;
-  }
-
-  return (row.listas_evento.regra || "").trim() || null;
-}
-
-function criarIndiceParticipantesEvento(participantes: ParticipanteDuplicidadeRow[]) {
-  const nomesExistentes = new Set<string>();
-  const participantePorNome = new Map<string, ParticipanteDuplicidadeRow>();
-
-  participantes.forEach((participante) => {
-    const nomeNormalizado = participante.nome_normalizado || normalizarNomeParticipante(participante.nome || "");
-    if (!nomeNormalizado) {
-      return;
-    }
-
-    nomesExistentes.add(nomeNormalizado);
-    if (!participantePorNome.has(nomeNormalizado)) {
-      participantePorNome.set(nomeNormalizado, participante);
-    }
-  });
-
-  return { nomesExistentes, participantePorNome };
 }
 
 function normalizarVisibilidade(valor: string | null | undefined) {
@@ -339,153 +294,50 @@ export default function ListaPublicaPage() {
 
     const listaCompleta = lista.tipo_lista === "vip";
 
-    if (!listaCompleta) {
-      const nomesValidos = extrairNomesUnicosPorLinha(nomesEmMassa);
-
-      if (nomesValidos.length === 0) {
-        setMensagemSucesso("");
-        setMensagemErro("Digite pelo menos um nome para continuar.");
-        return;
-      }
-
-      if (nomesValidos.length > 30) {
-        setMensagemSucesso("");
-        setMensagemErro("Você pode cadastrar até 30 nomes por vez.");
-        return;
-      }
-
-      setSalvando(true);
-      setMensagemErro("");
-      setMensagemSucesso("");
-
-      debugLog("EVENTO PARA VALIDACAO:", evento.id);
-      debugLog("NOMES INFORMADOS:", nomesValidos);
-
-      const payload: Array<{
-        evento_id: number;
-        lista_id: number;
-        nome: string;
-        nome_normalizado: string;
-        sexo_estimado: string;
-        confianca_sexo: number;
-        metodo_classificacao: string;
-        motor_inteligencia: string;
-        versao_motor: string;
-        classificado_em: string;
-        presente: boolean;
-      }> = [];
-
-      nomesValidos.forEach((nomeLinha) => {
-        const nomeNormalizado = normalizarNomeParticipante(nomeLinha);
-
-        if (!nomeNormalizado) {
-          return;
-        }
-
-        const classificacao = classificarParticipante(nomeLinha);
-
-        payload.push({
-          evento_id: evento.id,
-          lista_id: lista.id,
-          nome: nomeLinha,
-          nome_normalizado: nomeNormalizado,
-          sexo_estimado: classificacao.sexoEstimado,
-          confianca_sexo: classificacao.confiancaSexo,
-          metodo_classificacao: classificacao.metodoClassificacao,
-          motor_inteligencia: classificacao.motorInteligencia,
-          versao_motor: classificacao.versaoMotor,
-          classificado_em: classificacao.classificadoEm,
-          presente: false,
-        });
-      });
-
-      if (payload.length === 0) {
-        setSalvando(false);
-        setMensagemErro("");
-        setMensagemSucesso("Informe pelo menos um nome válido para continuar.");
-        return;
-      }
-
-      const { error: erroInsert } = await supabase.from("participantes").insert(payload);
-
-      setSalvando(false);
-
-      if (erroInsert) {
-        logSupabaseError("inserir-participantes-publico-simples", erroInsert);
-        if (erroEhDuplicidadeParticipante(erroInsert)) {
-          setMensagemErro("Participante já cadastrado nesta lista.");
-          return;
-        }
-        setMensagemErro("Não foi possível concluir o cadastro. Tente novamente.");
-        return;
-      }
-
-      setNomesEmMassa("");
-
-      registrarCompleteRegistration(payload.length);
-      setMensagemSucesso(`${payload.length} nomes foram adicionados com sucesso.`);
+    const nomes = listaCompleta ? [nome] : extrairNomesUnicosPorLinha(nomesEmMassa);
+    setMensagemErro("");
+    setMensagemSucesso("");
+    if (!nomes.length || !nomes[0].trim()) {
+      setMensagemErro("Informe pelo menos um nome válido para continuar.");
       return;
     }
-
-    if (!nome.trim()) {
-      setMensagemSucesso("");
-      setMensagemErro("Informe o nome para continuar.");
+    if (nomes.length > 30) {
+      setMensagemErro("Você pode cadastrar até 30 nomes por vez.");
       return;
     }
-
-    if (lista.tipo_lista === "vip" && !celular.trim()) {
-      setMensagemSucesso("");
+    if (listaCompleta && !celular.trim()) {
       setMensagemErro("Informe o celular para a Lista Completa.");
       return;
     }
-
     setSalvando(true);
-    setMensagemErro("");
-    setMensagemSucesso("");
-
-    const nomeNormalizado = normalizarNomeParticipante(nome);
-    const classificacao = classificarParticipante(nome);
-
-    const payload = {
-      evento_id: evento.id,
-      lista_id: lista.id,
-      nome: nome.trim(),
-      nome_normalizado: nomeNormalizado,
-      telefone: celular.trim() || null,
-      whatsapp: celular.trim() || null,
-      email: email.trim() || null,
-      data_nascimento: dataNascimento || null,
-      sexo: sexo.trim() || null,
-      sexo_estimado: classificacao.sexoEstimado,
-      confianca_sexo: classificacao.confiancaSexo,
-      metodo_classificacao: classificacao.metodoClassificacao,
-      motor_inteligencia: classificacao.motorInteligencia,
-      versao_motor: classificacao.versaoMotor,
-      classificado_em: classificacao.classificadoEm,
-      presente: false,
-    };
-
-    const { error: erroInsert } = await supabase.from("participantes").insert([payload]);
-
-    setSalvando(false);
-
-    if (erroInsert) {
-      logSupabaseError("inserir-participante-publico-vip", erroInsert);
-      if (erroEhDuplicidadeParticipante(erroInsert)) {
-        setMensagemErro("Participante já cadastrado nesta lista.");
+    try {
+      const resposta = await fetch("/api/participantes/publico", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slug, listaSlug, nomes,
+          ...(listaCompleta ? { celular, email, dataNascimento, sexo } : {}),
+        }),
+      });
+      const resultado = await resposta.json();
+      if (!resposta.ok) {
+        setMensagemErro(resultado.error);
         return;
       }
+      setNomesEmMassa("");
+      setNome("");
+      setCelular("");
+      setEmail("");
+      setDataNascimento("");
+      setSexo("");
+      registrarCompleteRegistration(resultado.inseridos);
+      setMensagemSucesso(listaCompleta ? "Cadastro realizado com sucesso!" :
+        `${resultado.inseridos} nomes foram adicionados com sucesso.`);
+    } catch {
       setMensagemErro("Não foi possível concluir o cadastro. Tente novamente.");
-      return;
+    } finally {
+      setSalvando(false);
     }
-
-    setNome("");
-    setCelular("");
-    setEmail("");
-    setDataNascimento("");
-    setSexo("");
-    registrarCompleteRegistration(1);
-    setMensagemSucesso("Cadastro realizado com sucesso!");
   }
 
   if (loading) {

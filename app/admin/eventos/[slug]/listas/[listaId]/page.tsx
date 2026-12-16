@@ -7,10 +7,9 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import AdminShell from "@/app/components/AdminShell";
 import AdminEventTabs from "@/app/components/AdminEventTabs";
+import type { Duplicidade } from "@/lib/cadastroParticipantes";
 import {
-  erroEhDuplicidadeParticipante,
-  mensagemDuplicidadeEvento,
-  normalizarNomeParticipante,
+  chaveDuplicidade,
   validarNomeCompletoParticipante,
 } from "@/lib/participantes";
 import {
@@ -45,31 +44,11 @@ type ParticipanteLista = {
   entrada_confirmada_em: string | null;
 };
 
-type ParticipanteDuplicidadeRow = {
-  id: number;
-  nome: string | null;
-  nome_normalizado: string | null;
-  lista_id: number | null;
-  listas_evento?: { regra: string | null } | Array<{ regra: string | null }> | null;
-};
-
 type ResumoImportacao = {
   inseridos: number;
   ignorados: number;
   ignoradosNomes: string[];
 };
-
-function obterRegraDuplicada(row: ParticipanteDuplicidadeRow | null | undefined) {
-  if (!row?.listas_evento) {
-    return null;
-  }
-
-  if (Array.isArray(row.listas_evento)) {
-    return (row.listas_evento[0]?.regra || "").trim() || null;
-  }
-
-  return (row.listas_evento.regra || "").trim() || null;
-}
 
 function rotuloTipoLista(tipoLista: string | null) {
   return tipoLista === "vip" ? "Lista Completa" : "Lista Simples";
@@ -158,42 +137,7 @@ function extrairNomesFlexiveisParaImportacao(texto: string) {
     candidatos.push(limparMarcadorInicialNome(linhaOriginal));
   }
 
-  const unicos: string[] = [];
-  const nomesNormalizados = new Set<string>();
-
-  for (const candidato of candidatos) {
-    const nomeLimpo = limparMarcadorInicialNome(candidato);
-
-    if (!nomeLimpo) continue;
-
-    const chave = normalizarNomeParticipante(nomeLimpo);
-
-    if (!chave || nomesNormalizados.has(chave)) continue;
-
-    nomesNormalizados.add(chave);
-    unicos.push(nomeLimpo);
-  }
-
-  return unicos;
-}
-
-function criarIndiceParticipantesEvento(participantes: ParticipanteDuplicidadeRow[]) {
-  const nomesExistentes = new Set<string>();
-  const participantePorNome = new Map<string, ParticipanteDuplicidadeRow>();
-
-  participantes.forEach((participante) => {
-    const nomeNormalizado = participante.nome_normalizado || normalizarNomeParticipante(participante.nome || "");
-    if (!nomeNormalizado) {
-      return;
-    }
-
-    nomesExistentes.add(nomeNormalizado);
-    if (!participantePorNome.has(nomeNormalizado)) {
-      participantePorNome.set(nomeNormalizado, participante);
-    }
-  });
-
-  return { nomesExistentes, participantePorNome };
+  return candidatos.map(limparMarcadorInicialNome).filter(Boolean);
 }
 
 export default function ParticipantesDaListaPage() {
@@ -231,6 +175,11 @@ export default function ParticipantesDaListaPage() {
   const [erroCadastro, setErroCadastro] = useState(false);
   const [excluindoParticipanteId, setExcluindoParticipanteId] = useState<number | null>(null);
   const [resumoImportacao, setResumoImportacao] = useState<ResumoImportacao | null>(null);
+  const [duplicidades, setDuplicidades] = useState<Duplicidade[]>([]);
+  useEffect(() => {
+    if (duplicidades.length) document.getElementById("conflitos-participantes")?.scrollIntoView({ block: "center" });
+  }, [duplicidades]);
+  const [resolvendo, setResolvendo] = useState(false);
   const [mostrarIgnorados, setMostrarIgnorados] = useState(false);
 
   const [nome, setNome] = useState("");
@@ -407,6 +356,42 @@ export default function ParticipantesDaListaPage() {
   const podeCadastrarParticipante = canManageParticipantsRole(roleUsuario);
   const podeExcluirParticipante = canCheckinRole(roleUsuario);
 
+  async function resolverDuplicidade(item: Duplicidade, modo: "mover" | "remover") {
+    if (!evento || !lista || roleUsuario !== "super_admin" || resolvendo) return;
+    if (modo === "remover" && !window.confirm(
+      `Excluir ${item.nome} (lista ${item.lista}) do evento ${evento.nome}? O cadastro e o histórico de check-in serão removidos. Será possível cadastrar novamente.`
+    )) return;
+    setResolvendo(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) throw new Error("Sua sessão expirou.");
+      const resposta = await fetch("/api/participantes", {
+        method: modo === "remover" ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({
+          modo, eventoId: evento.id, participanteId: item.participanteId,
+          origemId: item.origemId, nome: item.nome,
+          ...(modo === "remover" ? { confirmar: true } : { listaId: lista.id }),
+        }),
+      });
+      const resultado = await resposta.json();
+      if (!resposta.ok) throw new Error(resultado.error);
+      setDuplicidades(anteriores => anteriores.filter(d => d !== item).map(d => {
+        if (chaveDuplicidade(d.nome) !== chaveDuplicidade(item.nome)) return d;
+        if (modo === "mover") return { ...d, podeMover: false };
+        return item.origemId === lista.id ? { ...d, podeMover: true } : d;
+      }));
+      setErroCadastro(false);
+      setMensagemCadastro(modo === "mover" ? "Participante transferido." : "Participante excluído do evento.");
+      await carregarParticipantes(evento.id, lista.id);
+    } catch (erro) {
+      setErroCadastro(true);
+      setMensagemCadastro(erro instanceof Error ? erro.message : "Não foi possível atualizar a lista.");
+    } finally {
+      setResolvendo(false);
+    }
+  }
+
   async function importarParticipantesSimples(e: FormEvent) {
     e.preventDefault();
 
@@ -414,6 +399,7 @@ export default function ParticipantesDaListaPage() {
     setErroCadastro(false);
     setResumoImportacao(null);
     setMostrarIgnorados(false);
+    setDuplicidades([]);
 
     if (!evento || !lista) {
       setErroCadastro(true);
@@ -451,6 +437,7 @@ export default function ParticipantesDaListaPage() {
     const nomesValidos: string[] = [];
     const ignoradosNomes: string[] = [];
 
+    const chaves = new Set<string>();
     nomes.forEach((nomeItem) => {
       const validacao = validarNomeCompletoParticipante(nomeItem);
       if (!validacao.valido) {
@@ -458,48 +445,43 @@ export default function ParticipantesDaListaPage() {
         return;
       }
 
+      const chave = chaveDuplicidade(validacao.nomeAjustado);
+      if (chaves.has(chave)) {
+        ignoradosNomes.push(`${nomeItem} (repetido no lote)`);
+        return;
+      }
+      chaves.add(chave);
       nomesValidos.push(validacao.nomeAjustado);
     });
 
     let inseridos = 0;
+    let jaCadastrados = 0;
 
-    for (const nomeValido of nomesValidos) {
+    const conflitos: Duplicidade[] = [];
+    for (let inicio = 0; inicio < nomesValidos.length; inicio += 200) {
+      const lote = nomesValidos.slice(inicio, inicio + 200);
       try {
         const response = await fetch("/api/participantes", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            modo: "single",
-            eventoId: evento.id,
-            listaId: lista.id,
-            participante: {
-              nome: nomeValido,
-              whatsapp: null,
-              email: null,
-            },
-          }),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+          body: JSON.stringify({ modo: "bulk", eventoId: evento.id, listaId: lista.id, nomes: lote }),
         });
-
         const result = await response.json();
-
-        if (response.ok && !result.error) {
-          inseridos += 1;
-          continue;
-        }
-
-        if (response.status === 409 || String(result.error || "").toLowerCase().includes("ja cadastrado")) {
-          ignoradosNomes.push(nomeValido);
-          continue;
-        }
-
-        ignoradosNomes.push(`${nomeValido} (erro ao importar)`);
+        if (!response.ok) throw new Error(result.error);
+        inseridos += result.inseridos;
+        conflitos.push(...result.duplicidades);
+        // Um único nome enviado pode corresponder a várias listas históricas.
+        jaCadastrados += result.ignorados;
       } catch {
-        ignoradosNomes.push(`${nomeValido} (erro ao importar)`);
+        setSalvandoSimples(false);
+        setErroCadastro(true);
+        setDuplicidades(conflitos);
+        setMensagemCadastro(`Importação interrompida. ${inseridos} inserções confirmadas. Confira a lista antes de tentar novamente.`);
+        await carregarParticipantes(evento.id, lista.id);
+        return;
       }
     }
+    setDuplicidades(conflitos);
 
     setSalvandoSimples(false);
 
@@ -509,10 +491,10 @@ export default function ParticipantesDaListaPage() {
 
     setNomesEmMassa("");
     setErroCadastro(false);
-    setMensagemCadastro("Importacao concluida.");
+    setMensagemCadastro(conflitos.length ? "" : "Importação concluída.");
     setResumoImportacao({
       inseridos,
-      ignorados: ignoradosNomes.length,
+      ignorados: ignoradosNomes.length + jaCadastrados,
       ignoradosNomes,
     });
   }
@@ -524,6 +506,7 @@ export default function ParticipantesDaListaPage() {
     setErroCadastro(false);
     setResumoImportacao(null);
     setMostrarIgnorados(false);
+    setDuplicidades([]);
 
     if (!evento || !lista) {
       setErroCadastro(true);
@@ -582,7 +565,8 @@ export default function ParticipantesDaListaPage() {
 
     if (!response.ok || result.error) {
       setErroCadastro(true);
-      setMensagemCadastro(result.error || "Erro ao adicionar participante da Lista Completa.");
+      setDuplicidades(result.duplicidades ?? []);
+      setMensagemCadastro(result.duplicidades?.length ? "" : result.error || "Erro ao adicionar participante da Lista Completa.");
       return;
     }
 
@@ -722,6 +706,30 @@ export default function ParticipantesDaListaPage() {
       <div className="space-y-6">
         <AdminEventTabs slug={evento.slug} current="convidados" />
 
+        {duplicidades.length > 0 && (
+          <section id="conflitos-participantes" role="status" className="max-h-80 overflow-y-auto rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+            {duplicidades.map((item, indice) => (
+              <div key={item.participanteId ?? indice}>
+                <p className="font-semibold text-amber-950">{item.mensagem}</p>
+                {roleUsuario === "super_admin" && item.participanteId && (
+                  <div className="mt-2 flex flex-wrap gap-3">
+                    {item.podeMover && item.origemId !== lista.id && (
+                      <button type="button" disabled={resolvendo} className="rounded-xl bg-blue-900 px-4 py-2 text-white"
+                        onClick={() => void resolverDuplicidade(item, "mover")}>Transferir para esta lista</button>
+                    )}
+                    {item.origemId != null && (
+                      <button type="button" disabled={resolvendo} className="rounded-xl border border-red-300 px-4 py-2 text-red-800"
+                        onClick={() => void resolverDuplicidade(item, "remover")}>Excluir do evento</button>
+                    )}
+                    <button type="button" disabled={resolvendo} className="px-3 py-2 text-slate-800"
+                      onClick={() => setDuplicidades(anteriores => anteriores.filter(d => d !== item))}>Cancelar</button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </section>
+        )}
+
         <section className="bg-white border border-blue-100 rounded-3xl p-6 space-y-2 shadow-sm">
           <p className="text-sm text-slate-600">Nome da lista: <span className="text-slate-900 font-semibold">{lista.nome}</span></p>
           <p className="text-sm text-slate-600">Tipo da lista: <span className="text-slate-900 font-semibold">{rotuloTipoLista(lista.tipo_lista)}</span></p>
@@ -783,13 +791,13 @@ export default function ParticipantesDaListaPage() {
                 <p>✔ {resumoImportacao.inseridos} participantes adicionados.</p>
                 <p>⚠ {resumoImportacao.ignorados} participantes ignorados.</p>
 
-                {resumoImportacao.ignorados > 0 ? (
+                {resumoImportacao.ignoradosNomes.length > 0 ? (
                   <button
                     type="button"
                     onClick={() => setMostrarIgnorados((prev) => !prev)}
                     className="inline-flex min-h-10 items-center justify-center rounded-xl border border-amber-300 bg-amber-100 px-4 py-2 text-xs font-bold text-amber-800 transition hover:bg-amber-200"
                   >
-                    {mostrarIgnorados ? "Ocultar participantes ignorados" : "Ver participantes ignorados"}
+                    {mostrarIgnorados ? "Ocultar nomes inválidos ou repetidos no lote" : "Ver nomes inválidos ou repetidos no lote"}
                   </button>
                 ) : null}
 

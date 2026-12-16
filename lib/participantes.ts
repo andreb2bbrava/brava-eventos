@@ -133,13 +133,27 @@ export function calcularIndicadoresParticipantes(participantes: ParticipanteIndi
   return indicadores;
 }
 
+// A chave nunca substitui a grafia de exibição.
+export function limparNomeParticipante(valor: unknown) {
+  if (typeof valor !== "string") return "";
+  return valor
+    .replace(/[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/gu, "")
+    .replace(/[\p{White_Space}]+/gu, " ")
+    .trim();
+}
+
 export function normalizarNomeParticipante(valor: string | null | undefined) {
-  return String(valor ?? "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+  return limparNomeParticipante(valor)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/gu, "")
+    .replace(/ +/g, " ")
     .trim()
-    .toLowerCase()
-    .replace(/\s+/g, " ");
+    .toLowerCase();
+}
+
+// Comparação entre listas sem mudar o formato com espaços do índice legado.
+export function chaveDuplicidade(valor: string | null | undefined) {
+  return normalizarNomeParticipante(valor).replace(/ /g, "");
 }
 
 export function extrairNomesUnicosPorLinha(texto: string) {
@@ -151,7 +165,7 @@ export function extrairNomesUnicosPorLinha(texto: string) {
     .map((linha) => linha.trim())
     .filter(Boolean)
     .forEach((nomeLinha) => {
-      const nomeNormalizado = normalizarNomeParticipante(nomeLinha);
+      const nomeNormalizado = chaveDuplicidade(nomeLinha);
 
       if (!nomeNormalizado || nomesNormalizados.has(nomeNormalizado)) {
         return;
@@ -179,7 +193,7 @@ function normalizarTextoSimples(valor: string) {
 const termosBloqueadosNomeCompleto = new Set(["teste", "test", "aaaa"]);
 
 export function validarNomeCompletoParticipante(valor: string): ResultadoValidacaoNomeParticipante {
-  const nomeAjustado = String(valor || "").replace(/\s+/g, " ").trim();
+  const nomeAjustado = limparNomeParticipante(valor);
 
   if (!nomeAjustado) {
     return { valido: false, motivo: "Informe nome e sobrenome." };
@@ -228,15 +242,4 @@ export function erroEhDuplicidadeParticipante(error: SupabaseLikeError) {
 
   const texto = `${error.message || ""} ${error.details || ""}`.toLowerCase();
   return texto.includes("duplicate key value") && texto.includes("unique constraint");
-}
-
-export function mensagemDuplicidadeEvento(nome: string, regraLista?: string | null) {
-  const nomeAjustado = nome.trim() || "Este nome";
-  const regra = (regraLista || "").trim();
-
-  if (!regra) {
-    return "Este nome já está cadastrado neste evento.";
-  }
-
-  return `${nomeAjustado} já está cadastrado neste evento com a regra: ${regra}.`;
 }
