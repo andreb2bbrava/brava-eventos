@@ -209,7 +209,7 @@ export default function Home() {
               Listas
             </Link>
 
-            <Link href="/acessar" className="transition hover:text-blue-600">
+            <Link href="/login" className="transition hover:text-blue-600">
               Área Administrativa
             </Link>
           </nav>
@@ -522,7 +522,7 @@ export default function Home() {
               Privacidade
             </Link>
 
-            <Link href="/acessar" className="hover:text-white">
+            <Link href="/login" className="hover:text-white">
               Área Administrativa
             </Link>
           </div>
