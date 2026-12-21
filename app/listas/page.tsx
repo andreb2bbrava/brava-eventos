@@ -26,7 +26,7 @@ export default function Home() {
           </div>
           <div className="w-full md:w-auto">
             <Link
-              href="/acessar"
+              href="/login"
               className="inline-flex w-full md:w-auto items-center justify-center rounded-2xl bg-blue-600 px-6 py-4 text-white font-extrabold transition hover:bg-blue-500 min-h-11"
             >
               Area Administrativa
